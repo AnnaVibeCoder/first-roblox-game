@@ -19,6 +19,16 @@ function DebugService.log(message: string)
 	end
 end
 
+-- Lets you try a pass's cosmetics before the pass exists. Studio only.
+function DebugService.unlocksUnreleasedPasses(): boolean
+	return IS_STUDIO and GameConfig.Debug.UnlockUnreleasedPasses
+end
+
+-- Keeps Studio play tests away from real players' saves. Studio only.
+function DebugService.usesTemporaryWallets(): boolean
+	return IS_STUDIO and GameConfig.Debug.TemporaryWallets
+end
+
 function DebugService.cancelOffer(player: Player)
 	local pending = pendingOffers[player]
 	if pending then

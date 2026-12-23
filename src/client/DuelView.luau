@@ -1,36 +1,35 @@
 --!strict
--- Plain Milestone 1 interface, built in code. It draws server snapshots and holds
--- only one piece of its own state: the cut line the player has picked but not made.
+-- Plain Milestone 1 interface, built in code. It draws server snapshots in the player's
+-- equipped look. Its only other state is the cut line picked but not yet made.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local CutLogic = require(Shared:WaitForChild("CutLogic"))
+local Cosmetics = require(Shared:WaitForChild("Config"):WaitForChild("Cosmetics"))
 local Types = require(Shared:WaitForChild("Types"))
+local VictoryEffect = require(script.Parent:WaitForChild("VictoryEffect"))
+local Widgets = require(script.Parent:WaitForChild("Widgets"))
 
 export type Callbacks = {
 	onQueue: (join: boolean) -> (),
 	onCut: (matchId: string, cut: Types.Cut) -> (),
 	onReset: (matchId: string) -> (),
+	onHint: (matchId: string) -> (),
 }
 
 export type DuelView = {
 	render: (snapshot: Types.Snapshot) -> (),
+	setLoadout: (loadout: Cosmetics.Loadout) -> (),
 	updateTimer: (serverNow: number) -> (),
 }
 
 type Rect = { x: number, y: number, w: number, h: number }
 
 local COLORS = {
-	Panel = Color3.fromRGB(32, 36, 44),
-	Text = Color3.fromRGB(240, 240, 240),
-	Wood = Color3.fromRGB(205, 160, 105),
 	Fitted = Color3.fromRGB(110, 190, 120),
 	Slot = Color3.fromRGB(60, 68, 82),
-	Edge = Color3.fromRGB(70, 48, 26),
-	Line = Color3.fromRGB(230, 70, 60),
-	Button = Color3.fromRGB(65, 120, 210),
-	Disabled = Color3.fromRGB(80, 84, 92),
+	LineOutline = Color3.fromRGB(20, 20, 20),
 }
 local SLOT_GAP = 0.5 -- in grid cells
 local LINE_THICKNESS = 4 -- in pixels
@@ -50,46 +49,6 @@ local OUTCOME_TEXT: { [Types.Outcome]: string } = {
 }
 
 local DuelView = {}
-
-local function makeLabel(name: string, position: UDim2, size: UDim2, parent: Instance): TextLabel
-	local label = Instance.new("TextLabel")
-	label.Name = name
-	label.Position = position
-	label.Size = size
-	label.BackgroundTransparency = 1
-	label.Font = Enum.Font.GothamMedium
-	label.TextColor3 = COLORS.Text
-	label.TextScaled = true
-	label.Text = ""
-	label.Parent = parent
-	local limit = Instance.new("UITextSizeConstraint")
-	limit.MaxTextSize = 24
-	limit.Parent = label
-	return label
-end
-
-local function makeButton(name: string, position: UDim2, size: UDim2, parent: Instance): TextButton
-	local button = Instance.new("TextButton")
-	button.Name = name
-	button.Position = position
-	button.Size = size
-	button.BackgroundColor3 = COLORS.Button
-	button.Font = Enum.Font.GothamBold
-	button.TextColor3 = COLORS.Text
-	button.TextSize = 20
-	button.Text = name
-	button.Parent = parent
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = button
-	return button
-end
-
-local function setEnabled(button: TextButton, enabled: boolean)
-	button.Active = enabled
-	button.AutoButtonColor = enabled
-	button.BackgroundColor3 = if enabled then COLORS.Button else COLORS.Disabled
-end
 
 -- Places slots left to right, starting a new row when one would pass maxWidth.
 local function layoutSlots(slots: { Types.Size }, maxWidth: number): ({ Rect }, number, number)
@@ -133,28 +92,34 @@ end
 function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 	local current: Types.Snapshot = { phase = "Lobby" }
 	local selected: Types.Cut? = nil
+	local loadout: Cosmetics.Loadout = {}
+	local celebratedMatchId: string? = nil
+	local shownHint: Types.Cut? = nil
 
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "FairCut"
 	gui.ResetOnSpawn = false
 
 	local queueButton =
-		makeButton("Queue", UDim2.new(0.5, -110, 1, -76), UDim2.fromOffset(220, 56), gui)
+		Widgets.button("Queue", UDim2.new(0.5, -110, 1, -76), UDim2.fromOffset(220, 56), gui)
 
 	local panel = Instance.new("Frame")
 	panel.Name = "Duel"
 	panel.AnchorPoint = Vector2.new(0.5, 0.5)
 	panel.Position = UDim2.fromScale(0.5, 0.5)
 	panel.Size = UDim2.fromScale(0.94, 0.94)
-	panel.BackgroundColor3 = COLORS.Panel
+	panel.BackgroundColor3 = Widgets.Colors.Panel
 	panel.Visible = false
 	panel.Parent = gui
 
-	local mine = makeLabel("Mine", UDim2.fromScale(0.02, 0.02), UDim2.fromScale(0.3, 0.08), panel)
-	local timer = makeLabel("Timer", UDim2.fromScale(0.4, 0.02), UDim2.fromScale(0.2, 0.08), panel)
-	local rival = makeLabel("Rival", UDim2.fromScale(0.68, 0.02), UDim2.fromScale(0.3, 0.08), panel)
+	local mine =
+		Widgets.label("Mine", UDim2.fromScale(0.02, 0.02), UDim2.fromScale(0.3, 0.08), panel)
+	local timer =
+		Widgets.label("Timer", UDim2.fromScale(0.4, 0.02), UDim2.fromScale(0.2, 0.08), panel)
+	local rival =
+		Widgets.label("Rival", UDim2.fromScale(0.68, 0.02), UDim2.fromScale(0.3, 0.08), panel)
 	local status =
-		makeLabel("Status", UDim2.fromScale(0.05, 0.1), UDim2.fromScale(0.9, 0.08), panel)
+		Widgets.label("Status", UDim2.fromScale(0.05, 0.1), UDim2.fromScale(0.9, 0.08), panel)
 
 	local stageArea = Instance.new("Frame")
 	stageArea.Name = "StageArea"
@@ -163,16 +128,41 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 	stageArea.BackgroundTransparency = 1
 	stageArea.Parent = panel
 
-	local cutButton = makeButton("Cut", UDim2.new(0.5, 8, 1, -60), UDim2.new(0.4, 0, 0, 50), panel)
+	local cutButton =
+		Widgets.button("Cut", UDim2.new(0.5, 8, 1, -60), UDim2.new(0.4, 0, 0, 50), panel)
 	local resetButton =
-		makeButton("New board", UDim2.new(0.1, -8, 1, -60), UDim2.new(0.4, 0, 0, 50), panel)
+		Widgets.button("New board", UDim2.new(0.1, -8, 1, -60), UDim2.new(0.4, 0, 0, 50), panel)
+
+	local hintButton =
+		Widgets.button("Hint", UDim2.new(0.35, 4, 1, -60), UDim2.new(0.3, -8, 0, 50), panel)
+
+	-- Three buttons for players with the Hints upgrade, two for everyone else.
+	local function layoutButtons(withHint: boolean)
+		hintButton.Visible = withHint
+		local width = if withHint then UDim2.new(0.3, -8, 0, 50) else UDim2.new(0.4, 0, 0, 50)
+		resetButton.Size = width
+		cutButton.Size = width
+		resetButton.Position = if withHint
+			then UDim2.new(0.05, 4, 1, -60)
+			else UDim2.new(0.1, -8, 1, -60)
+		cutButton.Position = if withHint
+			then UDim2.new(0.65, 4, 1, -60)
+			else UDim2.new(0.5, 8, 1, -60)
+	end
 
 	local function canCut(): boolean
 		local match = current.match
-		return current.phase == "Active" and match ~= nil and not match.finished
+		return current.phase == "Active"
+			and match ~= nil
+			and not match.finished
+			and not match.timeUp
 	end
 
 	local drawStage: () -> ()
+
+	local function themeColor(index: number): Color3
+		return Color3.fromHex(Cosmetics.equipped(loadout, "BoardThemes").colors[index])
+	end
 
 	local function makeBlock(rect: Rect, units: Vector2, color: Color3, stage: Frame): TextButton
 		local block = Instance.new("TextButton")
@@ -185,7 +175,7 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		block.Parent = stage
 		local edge = Instance.new("UIStroke")
 		edge.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		edge.Color = COLORS.Edge
+		edge.Color = themeColor(2)
 		edge.Thickness = 2
 		edge.Parent = block
 		return block
@@ -197,7 +187,7 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		at: number,
 		color: Color3,
 		px: number
-	)
+	): Frame
 		local line = Instance.new("Frame")
 		line.BorderSizePixel = 0
 		line.BackgroundColor3 = color
@@ -205,25 +195,41 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		line.Position = if axis == "X" then UDim2.fromScale(at, 0) else UDim2.fromScale(0, at)
 		line.Size = if axis == "X" then UDim2.new(0, px, 1, 0) else UDim2.new(1, 0, 0, px)
 		line.Parent = block
+		return line
+	end
+
+	-- The chosen cut, in the player's saw skin. The outline keeps it visible on any board.
+	local function drawSelectedCut(block: GuiObject, axis: Types.Axis, at: number)
+		local colors = Cosmetics.equipped(loadout, "SawSkins").colors
+		local line = drawLine(block, axis, at, Color3.new(1, 1, 1), LINE_THICKNESS)
+		local gradient = Instance.new("UIGradient")
+		gradient.Color = ColorSequence.new(Color3.fromHex(colors[1]), Color3.fromHex(colors[2]))
+		gradient.Rotation = if axis == "X" then 90 else 0
+		gradient.Parent = line
+		local outline = Instance.new("UIStroke")
+		outline.Color = COLORS.LineOutline
+		outline.Thickness = 1
+		outline.Parent = line
 	end
 
 	local function drawGrid(block: GuiObject, size: Types.Size)
 		for offset = 1, size.w - 1 do
-			drawLine(block, "X", offset / size.w, COLORS.Edge, 1)
+			drawLine(block, "X", offset / size.w, themeColor(2), 1)
 		end
 		for offset = 1, size.h - 1 do
-			drawLine(block, "Y", offset / size.h, COLORS.Edge, 1)
+			drawLine(block, "Y", offset / size.h, themeColor(2), 1)
 		end
 	end
 
 	local function drawPiece(piece: Types.Piece, units: Vector2, fitted: boolean, stage: Frame)
-		local block = makeBlock(piece, units, if fitted then COLORS.Fitted else COLORS.Wood, stage)
+		local block =
+			makeBlock(piece, units, if fitted then COLORS.Fitted else themeColor(1), stage)
 		drawGrid(block, piece)
 
 		local cut = selected
 		if cut and cut.pieceId == piece.id then
 			local length = if cut.axis == "X" then piece.w else piece.h
-			drawLine(block, cut.axis, cut.offset / length, COLORS.Line, LINE_THICKNESS)
+			drawSelectedCut(block, cut.axis, cut.offset / length)
 		end
 
 		block.InputBegan:Connect(function(input: InputObject)
@@ -246,8 +252,12 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		stageArea:ClearAllChildren()
 		local match = current.match
 		local board = if match then match.board else nil
-		setEnabled(cutButton, canCut() and selected ~= nil)
-		setEnabled(resetButton, canCut() and match ~= nil and #match.pieces > 1)
+		Widgets.setEnabled(cutButton, canCut() and selected ~= nil)
+		Widgets.setEnabled(resetButton, canCut() and match ~= nil and #match.pieces > 1)
+		Widgets.setEnabled(
+			hintButton,
+			canCut() and match ~= nil and match.hintsLeft > 0 and match.hint == nil
+		)
 		if not match or not board then
 			return
 		end
@@ -294,11 +304,18 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		local result = match.result
 		if result then
 			local best = `Fewest possible: {result.par}`
-			return `{OUTCOME_TEXT[result.outcome]} {REASON_TEXT[result.reason]}. {best}`
+			local coins = if result.coins > 0 then `. +{result.coins} coins` else ""
+			return `{OUTCOME_TEXT[result.outcome]} {REASON_TEXT[result.reason]}. {best}{coins}`
 		elseif current.phase == "Countdown" then
 			return "Get ready..."
 		elseif match.finished then
 			return "Finished! Waiting for your opponent..."
+		elseif match.timeUp then
+			return "Time's up! Your opponent has Extra Time left..."
+		elseif match.hintOffTrack then
+			return "No hint fits this board. Press New board, then Hint again."
+		elseif match.hint then
+			return "Hint: the marked cut is a perfect one. Press Cut to use it."
 		end
 		return "Cut pieces to match every slot. Tap a grid line, then press Cut."
 	end
@@ -317,6 +334,32 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		selected = nil
 	end
 
+	-- Picks a newly arrived hint, once, so the player can still choose something else.
+	local function selectNewHint(match: Types.MatchView)
+		local hint = match.hint
+		local known = shownHint
+		local isNew = hint
+			and not (
+				known
+				and known.pieceId == hint.pieceId
+				and known.axis == hint.axis
+				and known.offset == hint.offset
+			)
+		if hint and isNew then
+			selected = hint
+		end
+		shownHint = hint
+	end
+
+	-- Once per match, however many snapshots arrive during the results.
+	local function celebrate(match: Types.MatchView)
+		local effect = if match.result then match.result.winnerEffect else nil
+		if effect and celebratedMatchId ~= match.matchId then
+			celebratedMatchId = match.matchId
+			VictoryEffect.play(effect, gui)
+		end
+	end
+
 	local function render(snapshot: Types.Snapshot)
 		current = snapshot
 		local match = snapshot.match
@@ -330,7 +373,19 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 			local done = if match.opponent.finished then " (done)" else ""
 			rival.Text = `{match.opponent.name}: {match.opponent.cuts} cuts{done}`
 			status.Text = statusText(match)
+			celebrate(match)
+			selectNewHint(match)
+			hintButton.Text = `Hint ({match.hintsLeft})`
+			layoutButtons(match.hintsLeft > 0 or hintButton.Visible)
+		else
+			shownHint = nil
+			layoutButtons(false)
 		end
+		drawStage()
+	end
+
+	local function setLoadout(newLoadout: Cosmetics.Loadout)
+		loadout = newLoadout
 		drawStage()
 	end
 
@@ -357,9 +412,16 @@ function DuelView.new(playerGui: Instance, callbacks: Callbacks): DuelView
 		end
 	end)
 
+	hintButton.Activated:Connect(function()
+		local match = current.match
+		if match and canCut() and match.hintsLeft > 0 and not match.hint then
+			callbacks.onHint(match.matchId)
+		end
+	end)
+
 	gui.Parent = playerGui
 	render(current)
-	return { render = render, updateTimer = updateTimer }
+	return { render = render, setLoadout = setLoadout, updateTimer = updateTimer }
 end
 
 return DuelView

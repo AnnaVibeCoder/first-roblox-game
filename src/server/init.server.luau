@@ -11,16 +11,23 @@ local Types = require(Shared.Types)
 
 local DebugService = require(script.DebugService)
 local MatchService = require(script.MatchService)
+local PassService = require(script.PassService)
 local QueueService = require(script.QueueService)
 local RateLimiter = require(script.RateLimiter)
 local SolveMonitor = require(script.SolveMonitor)
+local WalletService = require(script.WalletService)
 
 Net.createRemotes()
+PassService.start()
+WalletService.start()
 
 local limits = GameConfig.RateLimits
 local queueLimiter = RateLimiter.new(limits.Queue.burst, limits.Queue.perSecond)
 local cutLimiter = RateLimiter.new(limits.Cut.burst, limits.Cut.perSecond)
 local resetLimiter = RateLimiter.new(limits.Reset.burst, limits.Reset.perSecond)
+local equipLimiter = RateLimiter.new(limits.Equip.burst, limits.Equip.perSecond)
+local upgradeLimiter = RateLimiter.new(limits.Upgrade.burst, limits.Upgrade.perSecond)
+local hintLimiter = RateLimiter.new(limits.Hint.burst, limits.Hint.perSecond)
 
 local stateUpdate = Net.getRemote("StateUpdate")
 
@@ -95,11 +102,47 @@ Net.getRemote("ResetRequest").OnServerEvent:Connect(function(player: Player, pay
 	end
 end)
 
+Net.getRemote("EquipRequest").OnServerEvent:Connect(function(player: Player, payload: unknown)
+	local request = Net.parseEquip(payload)
+	if request and equipLimiter.allow(player, os.clock()) then
+		PassService.requestEquip(player, request)
+	end
+end)
+
+Net.getRemote("UpgradeRequest").OnServerEvent:Connect(function(player: Player, payload: unknown)
+	local key = Net.parseUpgradeKey(payload)
+	if key and upgradeLimiter.allow(player, os.clock()) then
+		WalletService.requestUpgrade(player, key)
+	end
+end)
+
+Net.getRemote("HintRequest").OnServerEvent:Connect(function(player: Player, payload: unknown)
+	local matchId = Net.parseMatchId(payload)
+	if matchId and hintLimiter.allow(player, os.clock()) then
+		MatchService.requestHint(player, matchId)
+	end
+end)
+
+local function addPlayer(player: Player)
+	PassService.addPlayer(player)
+	WalletService.addPlayer(player)
+end
+
+Players.PlayerAdded:Connect(addPlayer)
+for _, player in Players:GetPlayers() do
+	addPlayer(player)
+end
+
 Players.PlayerRemoving:Connect(function(player: Player)
 	leaveQueue(player)
 	MatchService.playerLeft(player)
 	queueLimiter.clear(player)
 	cutLimiter.clear(player)
 	resetLimiter.clear(player)
+	equipLimiter.clear(player)
+	upgradeLimiter.clear(player)
+	hintLimiter.clear(player)
+	PassService.removePlayer(player)
+	WalletService.removePlayer(player)
 	SolveMonitor.clear(player)
 end)

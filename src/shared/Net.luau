@@ -3,9 +3,31 @@
 
 local Types = require("./Types")
 
-export type RemoteName = "QueueRequest" | "CutRequest" | "ResetRequest" | "StateUpdate"
+export type RemoteName =
+	"QueueRequest"
+	| "CutRequest"
+	| "ResetRequest"
+	| "EquipRequest"
+	| "UpgradeRequest"
+	| "HintRequest"
+	| "StateUpdate"
+	| "ShopUpdate"
+	| "WalletUpdate"
 
-local REMOTE_NAMES: { RemoteName } = { "QueueRequest", "CutRequest", "ResetRequest", "StateUpdate" }
+-- key is a pass key; optionId is one of that pass's cosmetics.
+export type EquipRequest = { key: string, optionId: string }
+
+local REMOTE_NAMES: { RemoteName } = {
+	"QueueRequest",
+	"CutRequest",
+	"ResetRequest",
+	"EquipRequest",
+	"UpgradeRequest",
+	"HintRequest",
+	"StateUpdate",
+	"ShopUpdate",
+	"WalletUpdate",
+}
 local FOLDER_NAME = "Remotes"
 local MAX_ID_LENGTH = 64
 local MAX_INTEGER = 1_000_000
@@ -45,11 +67,33 @@ function Net.parseQueue(payload: unknown): boolean?
 	return nil
 end
 
-function Net.parseMatchId(payload: unknown): string?
-	if type(payload) == "string" and #payload > 0 and #payload <= MAX_ID_LENGTH then
-		return payload
+local function asId(value: unknown): string?
+	if type(value) == "string" and #value > 0 and #value <= MAX_ID_LENGTH then
+		return value
 	end
 	return nil
+end
+
+function Net.parseMatchId(payload: unknown): string?
+	return asId(payload)
+end
+
+function Net.parseUpgradeKey(payload: unknown): string?
+	return asId(payload)
+end
+
+-- Checks the shape only. Cosmetics.canEquip decides whether it is allowed.
+function Net.parseEquip(payload: unknown): EquipRequest?
+	if type(payload) ~= "table" then
+		return nil
+	end
+	local request = payload :: { [string]: unknown }
+	local key = asId(request.key)
+	local optionId = asId(request.optionId)
+	if not key or not optionId then
+		return nil
+	end
+	return { key = key, optionId = optionId }
 end
 
 function Net.parseCut(payload: unknown): Types.CutRequest?

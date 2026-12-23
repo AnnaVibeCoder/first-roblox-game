@@ -8,13 +8,16 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Shared = ReplicatedStorage.Shared
 local CutLogic = require(Shared.CutLogic)
 local GameConfig = require(Shared.Config.GameConfig)
+local HintLogic = require(Shared.HintLogic)
 local MatchRules = require(Shared.MatchRules)
 local Net = require(Shared.Net)
 local Types = require(Shared.Types)
 
 local DebugService = require(script.Parent.DebugService)
 local Frames = require(script.Parent.Data.Frames) :: { Types.Frame }
+local PassService = require(script.Parent.PassService)
 local SolveMonitor = require(script.Parent.SolveMonitor)
+local WalletService = require(script.Parent.WalletService)
 
 -- player is nil for the Studio practice opponent.
 export type Entrant = { player: Player?, name: string }
@@ -26,6 +29,12 @@ type Participant = {
 	nextId: number,
 	cuts: number,
 	finishedAt: number?,
+	-- Upgrades are read once, at the start, so buying one cannot change a running duel.
+	extraTime: number,
+	deadline: number, -- set when the round becomes Active
+	hintsLeft: number,
+	hint: Types.Cut?,
+	hintOffTrack: boolean,
 }
 
 export type Match = {
@@ -33,6 +42,7 @@ export type Match = {
 	frame: Types.Frame,
 	phase: Types.Phase,
 	phaseEndsAt: number,
+	activeSince: number,
 	timer: thread?,
 	participants: { Participant }, -- always exactly two
 	verdict: MatchRules.Verdict?,
@@ -58,14 +68,38 @@ local function pickFrame(): Types.Frame
 end
 
 local function newParticipant(entrant: Entrant, frame: Types.Frame): Participant
+	local player = entrant.player
 	return {
-		player = entrant.player,
+		player = player,
 		name = entrant.name,
 		pieces = CutLogic.newBoard(frame.board, 1),
 		nextId = 2,
 		cuts = 0,
 		finishedAt = nil,
+		extraTime = if player then WalletService.upgradeValue(player, "ExtraTime") else 0,
+		deadline = 0,
+		hintsLeft = if player then WalletService.upgradeValue(player, "Hints") else 0,
+		hint = nil,
+		hintOffTrack = false,
 	}
+end
+
+local function outcomeFor(verdict: MatchRules.Verdict, index: number): Types.Outcome
+	if verdict.winner then
+		return if verdict.winner == index then "Win" else "Lose"
+	end
+	return "Draw"
+end
+
+local function coinsFor(match: Match, index: number, verdict: MatchRules.Verdict): number
+	if match.participants[index].cuts == 0 then
+		return 0
+	end
+	return GameConfig.Rewards[outcomeFor(verdict, index)]
+end
+
+local function hasTime(match: Match, participant: Participant): boolean
+	return match.phase == "Active" and now() < participant.deadline
 end
 
 local function resultFor(match: Match, index: number): Types.ResultView?
@@ -73,11 +107,14 @@ local function resultFor(match: Match, index: number): Types.ResultView?
 	if not verdict then
 		return nil
 	end
-	local outcome: Types.Outcome = "Draw"
-	if verdict.winner then
-		outcome = if verdict.winner == index then "Win" else "Lose"
-	end
-	return { outcome = outcome, reason = verdict.reason, par = #match.frame.solution }
+	local winner = if verdict.winner then match.participants[verdict.winner].player else nil
+	return {
+		outcome = outcomeFor(verdict, index),
+		reason = verdict.reason,
+		par = #match.frame.solution,
+		winnerEffect = if winner then PassService.equippedId(winner, "VictoryEffects") else nil,
+		coins = coinsFor(match, index, verdict),
+	}
 end
 
 local function viewFor(match: Match, index: number): Types.MatchView
@@ -86,12 +123,16 @@ local function viewFor(match: Match, index: number): Types.MatchView
 	local revealed = match.phase ~= "Countdown"
 	return {
 		matchId = match.id,
-		phaseEndsAt = match.phaseEndsAt,
+		phaseEndsAt = if match.phase == "Active" then me.deadline else match.phaseEndsAt,
 		board = if revealed then match.frame.board else nil,
 		slots = if revealed then match.frame.slots else {},
 		pieces = if revealed then me.pieces else {},
 		cuts = me.cuts,
 		finished = me.finishedAt ~= nil,
+		timeUp = match.phase == "Active" and not hasTime(match, me),
+		hintsLeft = me.hintsLeft,
+		hint = me.hint,
+		hintOffTrack = me.hintOffTrack,
 		opponent = {
 			name = rival.name,
 			cuts = rival.cuts,
@@ -140,6 +181,13 @@ end
 
 local function finish(match: Match, verdict: MatchRules.Verdict)
 	match.verdict = verdict
+	for index, participant in match.participants do
+		local player = participant.player
+		local coins = coinsFor(match, index, verdict)
+		if player and coins > 0 then
+			WalletService.rewardMatch(player, match.id, coins)
+		end
+	end
 	DebugService.log(`match {match.id} over: winner={verdict.winner} reason={verdict.reason}`)
 	enterPhase(match, "Results", GameConfig.ResultsLength, function()
 		close(match)
@@ -151,7 +199,40 @@ local function decide(match: Match)
 end
 
 local function canAct(match: Match, participant: Participant): boolean
-	return match.phase == "Active" and now() < match.phaseEndsAt and participant.finishedAt == nil
+	return hasTime(match, participant) and participant.finishedAt == nil
+end
+
+-- Extra Time gives players different deadlines, so the round runs in stages: up to the next
+-- deadline that still matters, then on again if someone can still cut.
+local function continueRound(match: Match)
+	local nextDeadline = math.huge
+	for _, participant in match.participants do
+		if canAct(match, participant) then
+			nextDeadline = math.min(nextDeadline, participant.deadline)
+		end
+	end
+	if nextDeadline == math.huge then
+		decide(match)
+	else
+		enterPhase(match, "Active", nextDeadline - now(), function()
+			continueRound(match)
+		end)
+	end
+end
+
+local function beginRound(match: Match)
+	match.phase = "Active"
+	match.activeSince = now()
+	for _, participant in match.participants do
+		participant.deadline = match.activeSince + GameConfig.RoundLength + participant.extraTime
+	end
+	continueRound(match)
+end
+
+local function isOver(match: Match): boolean
+	local first, second = match.participants[1], match.participants[2]
+	return MatchRules.isSettled(first, second)
+		or not (canAct(match, first) or canAct(match, second))
 end
 
 function MatchService.start(first: Entrant, second: Entrant): Match
@@ -161,6 +242,7 @@ function MatchService.start(first: Entrant, second: Entrant): Match
 		frame = frame,
 		phase = "Countdown",
 		phaseEndsAt = 0,
+		activeSince = 0,
 		timer = nil,
 		participants = { newParticipant(first, frame), newParticipant(second, frame) },
 		verdict = nil,
@@ -173,9 +255,7 @@ function MatchService.start(first: Entrant, second: Entrant): Match
 
 	DebugService.log(`match {match.id}: {first.name} vs {second.name} on {frame.id}`)
 	enterPhase(match, "Countdown", GameConfig.Countdown, function()
-		enterPhase(match, "Active", GameConfig.RoundLength, function()
-			decide(match)
-		end)
+		beginRound(match)
 	end)
 	return match
 end
@@ -184,13 +264,17 @@ function MatchService.isInMatch(player: Player): boolean
 	return matchByPlayer[player] ~= nil
 end
 
--- Only valid while the round is Active, when phaseEndsAt marks the end of the round.
 local function recordSolve(match: Match, participant: Participant, finishedAt: number)
 	local player = participant.player
 	if player then
-		local startedAt = match.phaseEndsAt - GameConfig.RoundLength
 		local par = #match.frame.solution
-		SolveMonitor.record(player, match.frame.id, participant.cuts, par, finishedAt - startedAt)
+		SolveMonitor.record(
+			player,
+			match.frame.id,
+			participant.cuts,
+			par,
+			finishedAt - match.activeSince
+		)
 	end
 end
 
@@ -208,13 +292,15 @@ function MatchService.applyCut(match: Match, index: number, cut: Types.Cut): boo
 	participant.pieces = pieces
 	participant.nextId += 2
 	participant.cuts += 1
+	participant.hint = nil
+	participant.hintOffTrack = false
 	if CutLogic.isComplete(pieces, match.frame.slots) then
 		local finishedAt = now()
 		participant.finishedAt = finishedAt
 		recordSolve(match, participant, finishedAt)
 	end
 
-	if MatchRules.isSettled(match.participants[1], match.participants[2]) then
+	if isOver(match) then
 		decide(match)
 	else
 		broadcast(match)
@@ -253,8 +339,30 @@ function MatchService.requestReset(player: Player, matchId: string)
 		-- Ids keep counting up, so late cuts aimed at the old board are refused.
 		participant.pieces = CutLogic.newBoard(match.frame.board, participant.nextId)
 		participant.nextId += 1
+		participant.hint = nil
+		participant.hintOffTrack = false
 		broadcast(match)
 	end
+end
+
+-- Sends the player one good cut. Asking again before using it is free.
+function MatchService.requestHint(player: Player, matchId: string)
+	local match, index = findSeat(player, matchId)
+	if not match then
+		return
+	end
+	local participant = match.participants[index]
+	if participant.hintsLeft < 1 or participant.hint or not canAct(match, participant) then
+		return
+	end
+	local hint = HintLogic.nextCut(match.frame, participant.pieces)
+	if hint then
+		participant.hint = hint
+		participant.hintsLeft -= 1
+	else
+		participant.hintOffTrack = true -- not charged for
+	end
+	broadcast(match)
 end
 
 function MatchService.playerLeft(player: Player)
